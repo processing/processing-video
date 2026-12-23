@@ -36,6 +36,8 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.lang.reflect.*;
 
 import org.freedesktop.gstreamer.*;
@@ -767,88 +769,49 @@ public class Capture extends PImage implements PConstants {
     for (int i=0; i < devices.size(); i++) {
       String deviceName = assignDisplayName(devices.get(i), i);
       if (devices.get(i).getDisplayName().equals(device) || devices.get(i).getName().equals(device) || deviceName.equals(device)) {
-        return parseCaps(devices.get(i));
+        return parseCaps(devices.get(i).getCaps());
       }
     }
     return new String[]{};
   }
 
-  static private String[] parseCaps(Device dev) {
-    String[] caps = dev.getCaps().toString().split(";");
-    ArrayList<String> devCaps = new ArrayList<String>();
+  // GStreamer serializes fields in the order supplied by the device. Match each
+  // field by key, consuming brackets so internal commas aren't field separators.
+  private static final String POSITIVE_INT = "[1-9][0-9]*";
+  private static final String RATE = "[0-9]+/" + POSITIVE_INT;
+  private static final Pattern CAP_WIDTH =
+      Pattern.compile(",\\s*width=\\(int\\)(" + POSITIVE_INT + ")\\s*(?=,|$)");
+  private static final Pattern CAP_HEIGHT =
+      Pattern.compile(",\\s*height=\\(int\\)(" + POSITIVE_INT
+          + "|\\{\\s*" + POSITIVE_INT + "(?:\\s*,\\s*" + POSITIVE_INT + ")*\\s*\\})\\s*(?=,|$)");
+  private static final Pattern CAP_FRAMERATE =
+      Pattern.compile(",\\s*framerate=\\(fraction\\)(?:(" + RATE
+          + ")|\\[\\s*" + RATE + "\\s*,\\s*(" + RATE + ")\\s*\\])\\s*(?=,|$)");
 
-    for (String cap: caps) {
-      if (cap.indexOf("video/x-raw,") == -1) continue; // Looking for raw caps (excluding GLMemory stuff)
+  static String[] parseCaps(Caps caps) {
+    ArrayList<String> devCaps = new ArrayList<>();
+    for (String cap : caps.toString().split(";")) {
+      // Preserve the filter for ordinary raw video (not GLMemory, encoded, etc.).
+      if (!cap.trim().startsWith("video/x-raw,")) continue;
 
-      int indexWidth = cap.indexOf("width");
-      int indexHeight = cap.indexOf("height");
-      int indexFramerate = cap.indexOf("framerate");
+      Matcher width = CAP_WIDTH.matcher(cap);
+      Matcher height = CAP_HEIGHT.matcher(cap);
+      Matcher framerate = CAP_FRAMERATE.matcher(cap);
+      if (!width.find() || !height.find() || !framerate.find()) continue;
 
-      String stringWidth = "";
-      String stringHeight = "";
-      String stringFramerate = "";
+      // Preserve the previous convention of showing the upper endpoint of a
+      // frame-rate range and reporting FPS as an integer.
+      String rate = framerate.group(1) != null ? framerate.group(1) : framerate.group(2);
+      String[] parts = rate.split("/");
+      int fps = Integer.parseInt(parts[0]) / Integer.parseInt(parts[1]);
 
-      if (0 < indexWidth && 0 < indexHeight && 0 < indexFramerate) {
-        stringWidth = cap.substring(indexWidth, cap.indexOf(',', indexWidth));
-        stringHeight = cap.substring(indexHeight, cap.indexOf(", format", indexHeight));
-        stringFramerate = cap.substring(indexFramerate, cap.indexOf(']', indexFramerate));
-      }
-//      PApplet.println("=======>", cap);
-      if (0 < stringHeight.indexOf("{")) {
-        // A list of heights... something like "height=(int){ 448, 600 }
-        stringHeight = stringHeight.substring(13, stringHeight.length() - 1);
-        String[] values = stringHeight.split(",");
-        for (String value: values) {
-          stringHeight = "height=(int)" + value.trim();
-          addCapStringsToList(stringWidth, stringHeight, stringFramerate, devCaps);
-        }
-      } else {
-        addCapStringsToList(stringWidth, stringHeight, stringFramerate, devCaps);
-      }
-    }
-
-    String[] out = new String[0];
-    return devCaps.toArray(out);
-  }
-
-  static private void addCapStringsToList(String stringWidth, String stringHeight, String stringFramerate, ArrayList<String> devCaps) {
-    if (0 < stringWidth.split("=").length) { // Expecting a string of the form "width=(int)1600"
-      stringWidth = stringWidth.substring(11);
-      try {
-        Integer.parseInt(stringWidth);
-      } catch (NumberFormatException ex) {
-        stringHeight = "";
+      String heights = height.group(1);
+      if (heights.startsWith("{")) heights = heights.substring(1, heights.length() - 1);
+      for (String h : heights.split(",")) {
+        devCaps.add("size=" + width.group(1) + "x" + h.trim() + ",fps=" + fps);
       }
     }
-    if (0 < stringHeight.split("=").length) { // Expecting a string of the form "height=(int)896"
-      stringHeight = stringHeight.substring(12);
-      try {
-        Integer.parseInt(stringHeight);
-      } catch (NumberFormatException ex) {
-        stringHeight = "";
-      }
-    }
-    if (0 < stringFramerate.split("=,").length) { // Expecting a string of the form "framerate=(fraction)[ 5/1, 10000000/333333"
-      stringFramerate = stringFramerate.substring(stringFramerate.indexOf("="));
-      String[] fpsParts = stringFramerate.split(",");
-      if (1 < fpsParts.length) {
-        stringFramerate = fpsParts[1].trim();
-        fpsParts = stringFramerate.split("/");
-        if (fpsParts.length == 2) {
-          try {
-            int fpsNumerator = Integer.parseInt(fpsParts[0]);
-            int fpsDenominator = Integer.parseInt(fpsParts[1]);
-            int fps = fpsNumerator / fpsDenominator;
-            stringFramerate = String.valueOf(fps);
-          } catch (NumberFormatException ex) {
-            stringFramerate = "";
-          }
-        }
-      }
-    }
-    if (!stringWidth.equals("") && !stringHeight.equals("") && !stringFramerate.equals("")) {
-      devCaps.add("size=" + stringWidth + "x" + stringHeight + ",fps=" + stringFramerate);
-    }
+    return devCaps.toArray(new String[0]);
   }
 
   static private String assignDisplayName(Device d, int pos) {
